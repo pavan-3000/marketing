@@ -1,0 +1,42 @@
+-- Up Migration
+--
+-- Stage 7 Phase 4 ("Intelligence") section 15 — wires growth_experiments'
+-- 'email_subject' target type (apps/api/src/lib/experimentEngine.ts,
+-- declared since 642_create_growth_experiments.sql but never actually
+-- consumed at real send time nor applied to a real entity until this
+-- migration) to the one real place an outreach email's subject line is
+-- decided for a given sequence step: apps/api/src/lib/advanceSequences.ts's
+-- email-step branch.
+--
+-- Before this: a 'sequence_steps' row (047_create_sequence_steps.sql) has
+-- no subject of its own at all — the subject sent is always the per-lead
+-- message_draft_variants.subject pulled from an approved draft. There was
+-- therefore no real column anywhere to durably apply a winning
+-- 'email_subject' experiment's variant to, once approved
+-- (executeApprovedExperimentAction's 'landing_page'/'cta' branches update a
+-- real column on landing_pages the same way; 'email_subject' had no
+-- equivalent target).
+--
+-- subject_override is nullable and additive: NULL means exactly today's
+-- existing behavior (use the approved draft's own subject, unchanged for
+-- every existing step/tenant). It is populated in exactly two ways, both
+-- new as of this round:
+--   1. While an 'email_subject' experiment targeting this step is actively
+--      'running', advanceSequences.ts uses the per-lead stable-hashed
+--      variant's own `subject` field (growth_experiments.variants[].subject)
+--      INSTEAD of subject_override and instead of the draft's subject — see
+--      that file's own updated header comment.
+--   2. Once a human approves that experiment's winner
+--      (POST .../growth-experiments/:id/apply-winner, decided via the
+--      existing approvals queue), executeApprovedExperimentAction's new
+--      'email_subject' branch writes the winning variant's subject into
+--      THIS column, so every future send of this step (for any lead, after
+--      the experiment itself has concluded and no longer has a 'running'
+--      row to consult) keeps using the proven winner — a real, durable
+--      "stored subject/template" update, same convention as the existing
+--      'landing_page'/'cta' branches' UPDATE landing_pages.
+ALTER TABLE sequence_steps ADD COLUMN subject_override text;
+
+-- Down Migration
+
+ALTER TABLE sequence_steps DROP COLUMN IF EXISTS subject_override;

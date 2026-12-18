@@ -1,0 +1,294 @@
+/*
+  Entry stylesheet for the dashboard.
+
+  Layer order (lowest -> highest priority):
+    theme      Tailwind theme variables
+    base       small reset for new design-system components only
+    legacy     the original styles.css, untouched, used by pages not yet migrated
+    components design-system component styles
+    utilities  Tailwind utilities (always win over legacy rules)
+
+  Tailwind's preflight reset is intentionally NOT loaded: it would restyle
+  every page that still relies on styles.css. When a page is migrated, remove
+  only the styles.css rules that page used (see docs/UI_MIGRATION.md).
+*/
+@layer theme, base, legacy, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "./styles.css" layer(legacy);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@source "./";
+
+/* ------------------------------------------------------------------ */
+/* Design tokens — one source of truth                                 */
+/* ------------------------------------------------------------------ */
+/*
+  Brand-overridable tokens reuse the variable names the per-workspace
+  branding already sets (lib/theme.ts brandCssVars):
+    --primary, --primary-hover, --primary-soft, --sidebar-active-bg,
+    --primary-foreground, --primary-text
+  The defaults for the first four live in styles.css :root; the two new
+  ones get defaults here. Everything else is fixed.
+*/
+:root {
+  --primary-foreground: #06281c; /* ink on emerald: 8.9:1 */
+  --primary-text: #047857; /* emerald as text on white: 5.5:1 */
+
+  /* Surfaces */
+  --ui-surface: #ffffff;
+  --ui-surface-muted: #f8f9fc;
+  --ui-surface-sunken: #eef1f7;
+
+  /* Text — tuned for WCAG AA on white and on --bg */
+  --ui-text: #141a2b;
+  --ui-text-muted: #545c70; /* 6.6:1 on white */
+  --ui-text-subtle: #6b7286; /* 4.8:1 on white */
+
+  /* Lines */
+  --ui-border: #e1e5ee;
+  --ui-border-strong: #c9cfdc;
+
+  /* Status: text / soft background / solid */
+  --ui-success-fg: #04694a;
+  --ui-success-bg: #e3f6ee;
+  --ui-success: #10b981;
+  --ui-warning-fg: #8a4b00;
+  --ui-warning-bg: #fdf1dc;
+  --ui-warning: #e69615;
+  --ui-danger-fg: #a61b31;
+  --ui-danger-bg: #fdebee;
+  --ui-danger: #d93b54;
+  --ui-info-fg: #0b5f75;
+  --ui-info-bg: #e2f4f8;
+  --ui-info: #06b6d4;
+  --ui-neutral-fg: #434b5f;
+  --ui-neutral-bg: #eef0f5;
+
+  /* Sidebar (dark navy) — kept as-is: this is the dark "chip" look reused
+     elsewhere in the app (Tooltip bubbles, a few decorative/brand sections),
+     NOT the nav panel's own background — see --ui-nav* below for that. */
+  --ui-sidebar: #17213e;
+  --ui-sidebar-hover: #202c52;
+  --ui-sidebar-text: #e7e9f7;
+  --ui-sidebar-muted: #a3a9cc; /* 6.4:1 on navy */
+  --ui-sidebar-border: rgba(255, 255, 255, 0.08);
+
+  /* Nav (light, GCP-console style): the hamburger overlay, its flyouts and
+     the Level 2 scoped module panel in AppSidebar.tsx — distinct from the
+     --ui-sidebar* dark tokens above so changing this never touches Tooltip
+     bubbles or any other dark-chip usage elsewhere in the app. The active
+     row still uses --sidebar-active-bg (the tenant's own brand color at low
+     opacity, from lib/theme.ts) — readable here with dark --ui-nav-text on
+     top of a pale brand tint, same formula as before, just against a light
+     base instead of navy. */
+  --ui-nav: #f8f9fc;
+  --ui-nav-hover: #eef1f7;
+  --ui-nav-text: #141a2b;
+  --ui-nav-muted: #545c70; /* 6.6:1 on --ui-nav */
+  --ui-nav-border: #e1e5ee;
+
+  /* Chart accents (decorative illustrations only) */
+  --ui-chart-blue: #2563eb;
+  --ui-chart-violet: #8b5cf6;
+}
+
+@theme inline {
+  /* Fonts */
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-heading: "Space Grotesk", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Brand (follows the workspace's brand color) */
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-soft: var(--primary-soft);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-text: var(--primary-text);
+  --color-ring: color-mix(in srgb, var(--primary) 55%, transparent);
+
+  /* Surfaces & text */
+  --color-background: var(--bg);
+  --color-surface: var(--ui-surface);
+  --color-surface-muted: var(--ui-surface-muted);
+  --color-surface-sunken: var(--ui-surface-sunken);
+  --color-foreground: var(--ui-text);
+  --color-muted-foreground: var(--ui-text-muted);
+  --color-subtle-foreground: var(--ui-text-subtle);
+  --color-border: var(--ui-border);
+  --color-border-strong: var(--ui-border-strong);
+
+  /* Status */
+  --color-success: var(--ui-success);
+  --color-success-fg: var(--ui-success-fg);
+  --color-success-bg: var(--ui-success-bg);
+  --color-warning: var(--ui-warning);
+  --color-warning-fg: var(--ui-warning-fg);
+  --color-warning-bg: var(--ui-warning-bg);
+  --color-danger: var(--ui-danger);
+  --color-danger-fg: var(--ui-danger-fg);
+  --color-danger-bg: var(--ui-danger-bg);
+  --color-info: var(--ui-info);
+  --color-info-fg: var(--ui-info-fg);
+  --color-info-bg: var(--ui-info-bg);
+  --color-neutral-fg: var(--ui-neutral-fg);
+  --color-neutral-bg: var(--ui-neutral-bg);
+
+  /* Sidebar (dark chip — Tooltip, decorative sections; not the nav panel) */
+  --color-sidebar: var(--ui-sidebar);
+  --color-sidebar-hover: var(--ui-sidebar-hover);
+  --color-sidebar-active: var(--sidebar-active-bg);
+  --color-sidebar-text: var(--ui-sidebar-text);
+  --color-sidebar-muted: var(--ui-sidebar-muted);
+  --color-sidebar-border: var(--ui-sidebar-border);
+
+  /* Nav (light — the hamburger overlay / flyouts / Level 2 scoped panel) */
+  --color-nav: var(--ui-nav);
+  --color-nav-hover: var(--ui-nav-hover);
+  --color-nav-active: var(--sidebar-active-bg);
+  --color-nav-text: var(--ui-nav-text);
+  --color-nav-muted: var(--ui-nav-muted);
+  --color-nav-border: var(--ui-nav-border);
+
+  /* Chart accents */
+  --color-chart-blue: var(--ui-chart-blue);
+  --color-chart-violet: var(--ui-chart-violet);
+}
+
+@theme {
+  /* Radius: 8px for controls, 12px for cards and dialogs */
+  --radius-control: 8px;
+  --radius-card: 12px;
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04), 0 4px 12px -6px rgba(16, 24, 40, 0.08);
+  --shadow-overlay: 0 12px 32px -8px rgba(16, 24, 40, 0.22), 0 4px 8px -4px rgba(16, 24, 40, 0.08);
+
+  /* Type scale (rem; 16px root) */
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --text-body-sm: 0.8125rem;
+  --text-body-sm--line-height: 1.25rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.375rem;
+  --text-title-sm: 1rem;
+  --text-title-sm--line-height: 1.5rem;
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.75rem;
+  --text-page-title: 1.5rem;
+  --text-page-title--line-height: 2rem;
+
+  /* Spacing uses Tailwind's 4px base (p-1 = 4px, p-2 = 8px, ...). */
+}
+
+/* Visible keyboard focus ring for every interactive design-system element. */
+@utility focus-ring {
+  outline: none;
+  &:focus-visible {
+    outline: 2px solid var(--primary-text);
+    outline-offset: 2px;
+  }
+}
+
+/* Minimal reset scoped to design-system elements (preflight is off). */
+@layer base {
+  .ui-root,
+  [data-ui] {
+    font-family: var(--font-sans);
+    color: var(--ui-text);
+  }
+  [data-ui] :where(h1, h2, h3, h4, p, ul, ol, figure) {
+    margin: 0;
+  }
+  [data-ui] :where(ul, ol) {
+    padding: 0;
+    list-style: none;
+  }
+  [data-ui] :where(button) {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+  }
+  [data-ui] :where(button:disabled) {
+    cursor: not-allowed;
+  }
+  [data-ui] :where(table) {
+    border-collapse: collapse;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-ui] *,
+  [data-ui] *::before,
+  [data-ui] *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Sidebar nav: thin scrollbar that appears on hover/focus/scroll, and fades
+   away at rest, plus the top/bottom edge shadows that hint at more content. */
+@layer components {
+  .sidebar-nav-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+    scroll-padding-block: 24px;
+  }
+  .sidebar-nav-scroll:hover,
+  .sidebar-nav-scroll:focus-within,
+  .sidebar-nav-scroll.is-scrolling {
+    scrollbar-color: rgba(20, 26, 43, 0.28) transparent;
+  }
+  @supports not (scrollbar-width: thin) {
+    .sidebar-nav-scroll::-webkit-scrollbar {
+      width: 6px;
+    }
+    .sidebar-nav-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .sidebar-nav-scroll::-webkit-scrollbar-thumb {
+      background-color: transparent;
+      border-radius: 9999px;
+      transition: background-color 150ms ease;
+    }
+    .sidebar-nav-scroll:hover::-webkit-scrollbar-thumb,
+    .sidebar-nav-scroll:focus-within::-webkit-scrollbar-thumb,
+    .sidebar-nav-scroll.is-scrolling::-webkit-scrollbar-thumb {
+      background-color: rgba(20, 26, 43, 0.28);
+    }
+  }
+
+  .sidebar-nav-shadow {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 16px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms ease;
+    z-index: 1;
+  }
+  .sidebar-nav-shadow-top {
+    top: 0;
+    background: linear-gradient(to bottom, rgba(20, 26, 43, 0.1), transparent);
+  }
+  .sidebar-nav-shadow-bottom {
+    bottom: 0;
+    background: linear-gradient(to top, rgba(20, 26, 43, 0.1), transparent);
+  }
+  .sidebar-nav-shadow.is-visible {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-nav-scroll::-webkit-scrollbar-thumb,
+  .sidebar-nav-shadow {
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,42 @@
+server {
+    listen 80;
+    server_name ${NGINX_SERVER_NAME};
+
+    client_max_body_size 20m;
+
+    location /api/ {
+        proxy_pass http://api:4000/api/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # nginx's default 60s proxy_read_timeout is too short for genuinely
+        # slow-but-real endpoints like POST /competitors/discover (crawls up
+        # to 12 candidate sites sequentially via Crawl4AI) -- without this,
+        # a real, in-progress request that just takes a while gets cut off
+        # with a 504 before apps/api ever finishes it.
+        proxy_connect_timeout 180s;
+        proxy_send_timeout 180s;
+        proxy_read_timeout 180s;
+    }
+
+    # Serves the real tracking snippet (packages/embed-widget/analytics.js,
+    # mounted read-only below) directly as a static file. Without this
+    # location, this path fell through to the "/" catch-all below and the
+    # dashboard's own SPA fallback silently served index.html with a 200 for
+    # it — every install-snippet reference to "{origin}/embed/analytics.js"
+    # (GuidedSiteSetup.tsx) was loading the dashboard's HTML, not real JS, so
+    # no tracking code ever actually ran on any customer's site.
+    location /embed/ {
+        alias /usr/share/nginx/embed/;
+        add_header Cache-Control "public, max-age=300";
+    }
+
+    location / {
+        proxy_pass http://dashboard:3000/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

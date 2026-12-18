@@ -1,0 +1,52 @@
+# HTTPS variant of default.conf.template -- used only when `nginx`'s
+# NGINX_CONF_TEMPLATE is set to `default-ssl` (see docker-compose.yml's
+# `nginx` service), which also mounts the cert/key named below under
+# /etc/nginx/certs/. Plain HTTP (port 80) is redirected straight to HTTPS;
+# all real traffic is served from the 443 block below, identical routing to
+# default.conf.template otherwise.
+server {
+    listen 80;
+    server_name ${NGINX_SERVER_NAME};
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name ${NGINX_SERVER_NAME};
+
+    ssl_certificate     /etc/nginx/certs/${NGINX_SSL_CERT_FILE};
+    ssl_certificate_key /etc/nginx/certs/${NGINX_SSL_KEY_FILE};
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 20m;
+
+    location /api/ {
+        proxy_pass http://api:4000/api/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Same timeout fix as default.conf.template -- see that file's
+        # comment (POST /competitors/discover and similar genuinely-slow,
+        # real endpoints were being cut off at nginx's default 60s).
+        proxy_connect_timeout 180s;
+        proxy_send_timeout 180s;
+        proxy_read_timeout 180s;
+    }
+
+    # Same real-script fix as default.conf.template -- see that file's
+    # comment. Without this, every tracking-script src reference across the
+    # whole site loads the dashboard's SPA HTML instead of real JS.
+    location /embed/ {
+        alias /usr/share/nginx/embed/;
+        add_header Cache-Control "public, max-age=300";
+    }
+
+    location / {
+        proxy_pass http://dashboard:3000/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

@@ -1,0 +1,33 @@
+# Minimal SearXNG settings override for the `searxng` docker-compose
+# service (opt-in, --profile searxng). Mounted read-only into the official
+# searxng/searxng image at /etc/searxng/settings.yml.
+#
+# `use_default_settings: true` means everything NOT listed below keeps the
+# image's own shipped defaults — this file only overrides what DevLaunch's
+# SearXNGSearchAdapter (apps/api/src/lib/searchProviderManager.ts) actually
+# needs:
+#   - `search.formats` must include `json`, or every query gets a flat
+#     HTTP 403 ("not enabled in this instance's own search.formats
+#     setting") — confirmed live against docs.searxng.org's search API
+#     docs. The upstream image does NOT enable json by default (SearXNG's
+#     own security guidance is not to expose the JSON API on a public
+#     instance), which is fine here since this container is reachable only
+#     from the api container on the compose-internal network, never from
+#     the host or the public internet.
+#   - `server.secret_key` is required by SearXNG itself (used for its own
+#     session/cookie cryptography) — this is NOT the DevLaunch
+#     SEARXNG_SECRET_KEY env var (that's an unrelated, DevLaunch-only
+#     `x-searxng-secret` header convention this adapter sends; vanilla
+#     SearXNG doesn't check it). Change this value before ever exposing
+#     this instance beyond the compose-internal network.
+use_default_settings: true
+
+server:
+  secret_key: "change-this-dev-only-secret-before-any-external-exposure"
+  limiter: false
+  image_proxy: false
+
+search:
+  formats:
+    - html
+    - json

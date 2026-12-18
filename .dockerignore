@@ -1,0 +1,32 @@
+# No .dockerignore existed before, so every `docker compose build` sent the
+# ENTIRE repo (all build contexts use `context: .` in docker-compose.yml) to
+# the Docker daemon on every build, including node_modules (~400MB+) and
+# .git (~20MB+) — this is what made context transfer take minutes and is the
+# likely cause of a build getting canceled/timed out mid-transfer. None of
+# these are ever actually needed in a build: every Dockerfile runs its own
+# `npm install` from package.json (so dependencies get reinstalled fresh in
+# the image, not copied from the host), and every Dockerfile runs its own
+# `npm run build` (so dist/ gets rebuilt fresh, not copied from the host).
+
+node_modules
+**/node_modules
+.git
+**/dist
+dist
+**/coverage
+coverage
+*.log
+npm-debug.log*
+.DS_Store
+.vscode
+.idea
+.env
+.env.*
+!.env.example
+
+# Claude Code's own session data/worktrees living at the repo root — not
+# part of the application, and in this repo alone this one directory was
+# 833MB (far larger than node_modules), the single biggest contributor to
+# the canceled/stuck build's slow context transfer.
+.claude
+

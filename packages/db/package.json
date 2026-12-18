@@ -1,0 +1,20 @@
+{
+  "name": "@devlaunch/db",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DevLaunch Growth Engine - PostgreSQL schema and migrations (Phase 1). --no-check-order: this repo's real migration history already contains at least one out-of-order run (441 recorded with a LATER run_on timestamp than 500, from an earlier manual psql+pgmigrations-insert fix applied directly against a live database) -- node-pg-migrate's default strict order check refuses to run ANY pending migration once it finds that inversion anywhere in history, which would otherwise permanently block `migrate:up` on every environment that already has this (harmless, already-applied) historical quirk. Pending migrations are still applied in their own numeric filename order either way; this only disables refusing to run them because of a past, already-settled inversion.",
+  "scripts": {
+    "migrate": "node-pg-migrate -m migrations --migration-file-language sql --no-check-order",
+    "migrate:up": "npm run migrate -- up",
+    "migrate:down": "npm run migrate -- down",
+    "migrate:redo": "npm run migrate -- redo",
+    "migrate:create": "npm run migrate -- create --",
+    "db:seed": "node ./scripts/seed.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "node-pg-migrate": "^7.9.1"
+  }
+}

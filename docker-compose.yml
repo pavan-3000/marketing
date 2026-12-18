@@ -1,0 +1,540 @@
+name: devlaunch
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-devlaunch}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devlaunch}
+      POSTGRES_DB: ${POSTGRES_DB:-devlaunch_dev}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - devlaunch_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-devlaunch} -d ${POSTGRES_DB:-devlaunch_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - devlaunch_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Runs every pending SQL migration (packages/db/migrations) against
+  # `postgres` as its real table-owning superuser role, then exits 0 --
+  # idempotent via node-pg-migrate's own `pgmigrations` tracking table, so a
+  # repeat `docker compose up` with nothing new to apply just exits quickly
+  # rather than re-running anything. This is the fix for the recurring
+  # "column X does not exist" class of bug (schema drift between what's
+  # checked into packages/db/migrations and what's actually been applied to
+  # a given deployment's database) -- `docker compose up` now always
+  # applies the full migration history before api/worker are allowed to
+  # start, instead of that being a separate manual step an operator can
+  # forget. Runs as a one-shot job (`restart: "no"`), never a long-running
+  # service -- `api`/`worker` below block on it actually SUCCEEDING
+  # (`condition: service_completed_successfully`), not merely starting, so
+  # a migration failure (e.g. a bad migration file) stops the whole stack
+  # from coming up against a half-migrated database rather than starting
+  # api/worker against it anyway.
+  migrate:
+    build:
+      context: .
+      dockerfile: packages/db/Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # The real table-owning/DDL-privileged role (see the `api` service's
+      # own comment below on why this is deliberately NOT the same
+      # DATABASE_URL api/worker connect with) -- POSTGRES_USER/PASSWORD are
+      # this compose file's own Postgres image bootstrap superuser.
+      DATABASE_URL: postgres://${POSTGRES_USER:-devlaunch}:${POSTGRES_PASSWORD:-devlaunch}@postgres:5432/${POSTGRES_DB:-devlaunch_dev}
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: 4000
+      # Milestone 3 Phase 1 fix: the api/worker services connect as the real,
+      # non-superuser `devlaunch_app` role (packages/db/migrations/
+      # 321_create_app_role.sql) — NOT as POSTGRES_USER, which is the
+      # Postgres Docker image's bootstrap superuser (rolsuper=true,
+      # rolbypassrls=true). Postgres unconditionally bypasses RLS for
+      # superusers, so every prior "FORCE ROW LEVEL SECURITY" migration
+      # comment's safety claim was never actually enforced for this app's
+      # own connection until this change. See docs/SECURITY_REVIEW.md's
+      # "RLS bypass" entry for the full writeup. POSTGRES_USER/PASSWORD
+      # remain the migration-running/table-owning role (packages/db's
+      # `npm run migrate:up`, invoked separately, still needs that).
+      DATABASE_URL: postgres://${APP_DB_USER:-devlaunch_app}:${APP_DB_PASSWORD:-devlaunch_app_dev_only_change_me}@postgres:5432/${POSTGRES_DB:-devlaunch_dev}
+      REDIS_URL: redis://redis:6379
+      ALLOW_DEV_AUTH: ${ALLOW_DEV_AUTH:-true}
+      # Platform-admin "root" allowlist (apps/api/src/config/env.ts /
+      # middleware/tenant.ts) — was defined in .env and in code but never
+      # actually passed into this container, since `environment:` here is an
+      # explicit allowlist, not a blanket `.env` passthrough. Without this
+      # line, PLATFORM_ADMIN_EMAILS has never taken effect in this dev
+      # environment regardless of what .env said.
+      PLATFORM_ADMIN_EMAILS: ${PLATFORM_ADMIN_EMAILS:-}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-insecure-access-secret-change-me}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-dev-insecure-refresh-secret-change-me}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # apps/api/src/lib/crawl4aiClient.ts (used by routes/growthAnalyzer.ts
+      # and routes/competitors.ts crawling) reads these directly from
+      # process.env — previously only the `worker` service below set them,
+      # so every api-side crawl failed honestly with "CRAWL4AI_BASE_URL is
+      # not configured" even with the `crawl4ai` service up and healthy.
+      # `crawl4ai` here is this compose project's own service name on the
+      # shared network — reachable by the api container at this address
+      # only; it is never `localhost` from inside a container.
+      CRAWL4AI_BASE_URL: ${CRAWL4AI_BASE_URL:-}
+      CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:-}
+      # Competitor auto-discovery's Search Provider Manager
+      # (apps/api/src/lib/searchProviderManager.ts) and the separate
+      # webSearchProvider.ts agent-tool path both read these directly from
+      # process.env (see config/env.ts) — neither was ever passed through
+      # here, so both silently ran in their honest "not_configured"
+      # degraded state even with real keys sitting in .env.
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      SERPER_API_KEY: ${SERPER_API_KEY:-}
+      WEB_SEARCH_PROVIDER: ${WEB_SEARCH_PROVIDER:-}
+      # SerpApi (apps/api/src/lib/searchProviderManager.ts's "serpapi"
+      # adapter, env.serpApiKey, also used by lib/serpProvider.ts's SEO
+      # keyword-ranking provider) — same gap as TAVILY/SERPER above: this was
+      # only ever in .env, never passed into this container, so both the
+      # search-provider waterfall's legacy serpapi fallback and SEO keyword
+      # ranking silently ran "not_configured" regardless of a real key in .env.
+      SERPAPI_API_KEY: ${SERPAPI_API_KEY:-}
+      # Exa (apps/api/src/lib/searchProviderManager.ts's "exa" adapter,
+      # env.exaApiKey) — same passthrough gap as the others above: only
+      # ever in .env, never reached this container.
+      EXA_API_KEY: ${EXA_API_KEY:-}
+      # SearXNG (apps/api/src/lib/searchProviderManager.ts's "searxng"
+      # adapter, env.searxngBaseUrl/env.searxngSecretKey). Points at the
+      # `searxng` service below on the shared compose network — reachable
+      # by the api container at this address only, never `localhost`.
+      # SEARXNG_SECRET_KEY is a DevLaunch-side convention (an
+      # `x-searxng-secret` header this adapter sends), not an upstream
+      # SearXNG auth mechanism — see searchProviderManager.ts's own comment.
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-http://searxng:8080}
+      SEARXNG_SECRET_KEY: ${SEARXNG_SECRET_KEY:-}
+      # LLM provider credentials (apps/api/src/lib/llmProvider.ts, read via
+      # config/env.ts) — same gap as TAVILY/SERPER above: these were only
+      # ever in .env, never passed into this container, so every AI-backed
+      # feature (Growth Intelligence Report's executive summary, onboarding
+      # AI recommendations, SEO/content suggestions, AI sales assistant,
+      # etc.) silently ran in its honest "no provider configured" fallback
+      # regardless of real keys in .env.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MONTHLY_TOKEN_BUDGET_PER_TENANT: ${LLM_MONTHLY_TOKEN_BUDGET_PER_TENANT:-}
+      # Client PDF reports: no S3/object storage is configured in this
+      # environment, so generated report PDFs live on this local volume
+      # (shared with the worker service below, which is the only thing
+      # that writes into it — apps/api only reads, via the authenticated
+      # GET .../reports/:id/download route).
+      REPORT_FILES_DIR: /data/report_files
+      # Lead-magnet file uploads (Milestone 3, apps/api/src/lib/fileStorage.ts):
+      # same "no S3/object storage configured in this environment" situation
+      # as report_files above, on its OWN dedicated volume (different
+      # feature, different lifecycle/retention expectations) — only the api
+      # service touches this one; uploads are handled entirely in-process by
+      # routes/leadMagnetUploads.ts, unlike reports (generated by the worker).
+      LEAD_MAGNET_FILES_DIR: /data/lead_magnet_files
+      # Integrations (Milestone 2 shared foundation, apps/api/src/lib/
+      # credentialEncryption.ts) — AES-256-GCM key protecting every
+      # listmonk/chatwoot/postiz credential stored in integrations.
+      # encrypted_credential_ref. Left blank (no insecure fallback, unlike
+      # the JWT dev secrets above) rather than ever defaulting to a value
+      # that would let a real third-party secret be "encrypted" with a
+      # known key.
+      INTEGRATION_CREDENTIALS_KEY: ${INTEGRATION_CREDENTIALS_KEY:-}
+      # Chatwoot (apps/api/src/lib/chatwootClient.ts / chatwootWebhooks.ts):
+      # single-shared-instance env-var fallback, used only when a tenant/
+      # project hasn't connected its own per-tenant credential yet (see
+      # .env.chatwoot.example's own doc comment). `chatwoot` below is this
+      # compose project's own service name on the shared `devlaunch_default`
+      # network, reachable from the api container when the chatwoot
+      # profile is also up.
+      CHATWOOT_BASE_URL: ${CHATWOOT_BASE_URL:-http://chatwoot:3000}
+      CHATWOOT_ACCOUNT_ID: ${CHATWOOT_ACCOUNT_ID:-}
+      CHATWOOT_API_ACCESS_TOKEN: ${CHATWOOT_API_ACCESS_TOKEN:-}
+      CHATWOOT_WEBHOOK_SECRET: ${CHATWOOT_WEBHOOK_SECRET:-}
+      # WhatsApp Business Cloud API (apps/api/src/lib/whatsAppProvider.ts,
+      # apps/api/src/routes/whatsappWebhooks.ts) — env.ts already read these,
+      # but they were missing from this allowlist (see AGENTS.md's "explicit
+      # allowlist, not a blanket .env passthrough" gotcha), so a real
+      # .env value for any of them silently no-op'd as "not configured".
+      WHATSAPP_BUSINESS_PHONE_NUMBER_ID: ${WHATSAPP_BUSINESS_PHONE_NUMBER_ID:-}
+      WHATSAPP_BUSINESS_ACCESS_TOKEN: ${WHATSAPP_BUSINESS_ACCESS_TOKEN:-}
+      WHATSAPP_BUSINESS_APP_SECRET: ${WHATSAPP_BUSINESS_APP_SECRET:-}
+      WHATSAPP_BUSINESS_WEBHOOK_VERIFY_TOKEN: ${WHATSAPP_BUSINESS_WEBHOOK_VERIFY_TOKEN:-}
+      # Stage 4/5 lead-generation data providers (apps/api/src/config/env.ts,
+      # apps/api/src/lib/{hunterProvider,apolloProvider,clearbitProvider,
+      # peopleDataLabsProvider,abstractApiProvider,decisionMakerProvider}.ts) —
+      # same allowlist gap as TAVILY/SERPAPI/EXA above: these are read
+      # directly from process.env but were never listed here, so every
+      # decision-maker/contact-verification provider silently ran in its
+      # honest "not_configured" degraded state regardless of a real key
+      # sitting in .env. These are dev-mode/single-tenant fallbacks only — a
+      # tenant's own connected credential (POST /integrations/<provider>/connect)
+      # always takes priority over these env vars; see each provider file's
+      # own doc comment.
+      HUNTER_API_KEY: ${HUNTER_API_KEY:-}
+      APOLLO_API_KEY: ${APOLLO_API_KEY:-}
+      CLEARBIT_API_KEY: ${CLEARBIT_API_KEY:-}
+      PEOPLE_DATA_LABS_API_KEY: ${PEOPLE_DATA_LABS_API_KEY:-}
+      ABSTRACT_API_KEY: ${ABSTRACT_API_KEY:-}
+      GOOGLE_SEARCH_API_KEY: ${GOOGLE_SEARCH_API_KEY:-}
+      GOOGLE_SEARCH_ENGINE_ID: ${GOOGLE_SEARCH_ENGINE_ID:-}
+      # Official education-directory evidence (aisheDirectoryConnector.ts) —
+      # read directly from process.env (same as above), path to a locally
+      # downloaded AISHE/AIKosh CSV snapshot. Unset by default: the connector
+      # honestly reports not_configured and writes no evidence until an
+      # operator supplies a real dataset — never fabricated.
+      AISHE_DIRECTORY_SNAPSHOT_PATH: ${AISHE_DIRECTORY_SNAPSHOT_PATH:-}
+      # Outreach email (apps/api/src/lib/emailProvider.ts) — read directly
+      # from process.env, same allowlist gap as every block above: these
+      # were only ever in .env, never passed into this container, so
+      # getEmailProvider() always returned NotConfiguredEmailProvider
+      # regardless of a real SMTP credential sitting in .env. All five must
+      # be set for SmtpEmailProvider to activate (see emailProvider.ts's own
+      # "not ALL set" check).
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      # Inbound mailbox polling (apps/api/src/lib/imapMailboxProvider.ts) —
+      # Stage 7 Phase 1 bounce/complaint detection + live reply ingestion.
+      # Same "explicit allowlist, not a blanket .env passthrough" gotcha as
+      # every block above: all four of IMAP_HOST/IMAP_PORT/IMAP_USER/
+      # IMAP_PASS must be set for a real ImapFlowMailboxProvider to
+      # activate (see that file's own "not ALL set" check).
+      # IMAP_SECURE is optional (defaults to true/implicit TLS).
+      IMAP_HOST: ${IMAP_HOST:-}
+      IMAP_PORT: ${IMAP_PORT:-}
+      IMAP_USER: ${IMAP_USER:-}
+      IMAP_PASS: ${IMAP_PASS:-}
+      IMAP_SECURE: ${IMAP_SECURE:-}
+    ports:
+      - "${API_PORT:-4000}:4000"
+    volumes:
+      - devlaunch_report_files:/data/report_files
+      - devlaunch_lead_magnet_files:/data/lead_magnet_files
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      # See the `api` service's own comment above — same non-superuser
+      # devlaunch_app role, same reasoning.
+      DATABASE_URL: postgres://${APP_DB_USER:-devlaunch_app}:${APP_DB_PASSWORD:-devlaunch_app_dev_only_change_me}@postgres:5432/${POSTGRES_DB:-devlaunch_dev}
+      REDIS_URL: redis://redis:6379
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Only set/used if the optional `crawl4ai` profile service (below) is
+      # explicitly enabled with `--profile crawl4ai`. The worker does not
+      # require this to start or to run the market-research agent (which
+      # uses MockResearchAdapter by default) or the discovery connectors
+      # (which use the free PublicDirectoryConnector, not this service).
+      # Verified 2026-11-21 against a live unclecode/crawl4ai:0.9.6
+      # container (see docs/CRAWL4AI_VERIFICATION.md): that service also
+      # requires CRAWL4AI_API_TOKEN (same value as the crawl4ai service
+      # below) to be passed to HttpCrawl4AIBackend's apiToken option —
+      # without it, /crawl returns 401 for every request. The comment
+      # above previously named this exact requirement while the var itself
+      # was missing from this block — now actually added below.
+      CRAWL4AI_BASE_URL: ${CRAWL4AI_BASE_URL:-}
+      CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:-}
+      # Prospect Intelligence Pipeline sprint: weeklyDiscoveryCron.ts
+      # dynamically imports apps/api's compiled discoveryRun.js/
+      # leadQualification.js/companyVerification.js at runtime (see that
+      # file's own header comment) — every process.env.* read transitively
+      # by that imported code (config/env.ts, providerCredentials.ts,
+      # apolloDecisionMakerProvider.ts, hunterProvider.ts, crawl4aiClient.ts)
+      # resolves against THIS container's environment, not api's. Same
+      # "explicit allowlist, not a blanket passthrough" gap AGENTS.md already
+      # documents for the api service (confirmed live/consequential here,
+      # not just latent, for APOLLO_API_KEY specifically, since the weekly
+      # cron calls the decision-maker waterfall unconditionally for every
+      # organization it persists) — a tenant with no per-tenant stored
+      # credential got zero env-var fallback inside this container even with
+      # a real key in .env. A tenant's own connected credential
+      # (POST /integrations/<provider>/connect) still always takes priority
+      # over these; see each provider file's own doc comment.
+      HUNTER_API_KEY: ${HUNTER_API_KEY:-}
+      APOLLO_API_KEY: ${APOLLO_API_KEY:-}
+      CLEARBIT_API_KEY: ${CLEARBIT_API_KEY:-}
+      PEOPLE_DATA_LABS_API_KEY: ${PEOPLE_DATA_LABS_API_KEY:-}
+      ABSTRACT_API_KEY: ${ABSTRACT_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      SERPAPI_API_KEY: ${SERPAPI_API_KEY:-}
+      # Official education-directory evidence — see the matching comment in
+      # the api service block above. The worker (weeklyDiscoveryCron.ts) is
+      # where organization verification actually runs.
+      AISHE_DIRECTORY_SNAPSHOT_PATH: ${AISHE_DIRECTORY_SNAPSHOT_PATH:-}
+      GOOGLE_SEARCH_API_KEY: ${GOOGLE_SEARCH_API_KEY:-}
+      GOOGLE_SEARCH_ENGINE_ID: ${GOOGLE_SEARCH_ENGINE_ID:-}
+      # Prospect Discovery provider expansion: same explicit-allowlist gap
+      # this block's own comment above already documents for
+      # HUNTER_API_KEY/APOLLO_API_KEY/TAVILY_API_KEY/SERPAPI_API_KEY — the
+      # `api` service's environment block already passes these four through
+      # (see that service's own block), but this one, where weekly/scheduled
+      # discovery runs actually execute (weeklyDiscoveryCron.ts), did not.
+      # Fixed here so Exa/Serper/SearXNG-backed discovery_sources behave
+      # identically whether a run is triggered from the API or from the
+      # worker's scheduled cron.
+      SERPER_API_KEY: ${SERPER_API_KEY:-}
+      EXA_API_KEY: ${EXA_API_KEY:-}
+      # Same default as the `api` service's own SEARXNG_BASE_URL (the
+      # compose-network hostname of the `searxng` service below) — without
+      # it, a tenant relying on SEARXNG_BASE_URL's default (rather than an
+      # explicit .env override) would get a working self-hosted-search
+      # source from the API but a silently-unconfigured one from the
+      # worker's own scheduled/weekly discovery runs.
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-http://searxng:8080}
+      SEARXNG_SECRET_KEY: ${SEARXNG_SECRET_KEY:-}
+      # Client PDF reports: this is the service that actually generates and
+      # writes the PDF files (apps/worker/src/reports/), onto the same
+      # shared volume apps/api reads from. See the `api` service above for
+      # why this is a local volume and not S3/object storage.
+      REPORT_FILES_DIR: /data/report_files
+      # Hourly by default (see apps/worker/src/reports/scheduleLoop.ts);
+      # overridable for faster local testing.
+      REPORT_SCHEDULE_LOOP_INTERVAL_MS: ${REPORT_SCHEDULE_LOOP_INTERVAL_MS:-3600000}
+      # Outreach email (apps/api/src/lib/emailProvider.ts) — the worker's
+      # sequenceSchedulerCron.ts dynamically imports and calls apps/api's
+      # compiled advanceDueEnrollments() in-process, so getEmailProvider()
+      # runs with THIS container's own process.env, not the api container's.
+      # Same five vars as the api service above; without them here, the
+      # scheduled (cron-driven) email send path silently "advances without
+      # sending" even when the api service's own SMTP vars are correctly set.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      # Inbound mailbox polling (apps/api/src/lib/imapMailboxProvider.ts,
+      # dynamically imported in-process by apps/worker/src/jobs/
+      # inboxPollingCron.ts — same cross-app pattern as sequenceSchedulerCron.ts
+      # importing advanceDueEnrollments). This is the container that
+      # ACTUALLY runs the IMAP poll, so these vars are required here, not
+      # merely mirrored for consistency. Same four-required/one-optional
+      # convention as the api service above.
+      IMAP_HOST: ${IMAP_HOST:-}
+      IMAP_PORT: ${IMAP_PORT:-}
+      IMAP_USER: ${IMAP_USER:-}
+      IMAP_PASS: ${IMAP_PASS:-}
+      IMAP_SECURE: ${IMAP_SECURE:-}
+    volumes:
+      - devlaunch_report_files:/data/report_files
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(0)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # OPT-IN ONLY, not started by a plain `docker compose up`. Website-crawling
+  # backend for Crawl4AIResearchAdapter (see
+  # apps/worker/src/agents/researchAdapter.ts and ./websiteCrawler.ts) — not
+  # used by anything enabled by default (market-research uses
+  # MockResearchAdapter; lead discovery uses the free PublicDirectoryConnector,
+  # not this). Pulls an external image (unclecode/crawl4ai) on first use.
+  #
+  # Verified 2026-11-21 against a real running container (see
+  # docs/CRAWL4AI_VERIFICATION.md for the full session):
+  #   - Image tag pinned to `0.9.6` (was `:latest`) — confirmed this tag
+  #     resolves to the exact digest `:latest` pulled during verification.
+  #   - `/health` is the correct healthcheck path and does return 200 with
+  #     `{"status":"ok",...}` once the service is actually reachable.
+  #   - IMPORTANT: this image's entrypoint binds the API to the
+  #     CONTAINER's own loopback (127.0.0.1) ONLY unless CRAWL4AI_API_TOKEN
+  #     is set at container start — with no token, the `ports:` mapping
+  #     below is a no-op (the host and every other container get
+  #     "connection refused"/"connection reset", and the container still
+  #     reports itself healthy because its *internal* healthcheck curls its
+  #     own loopback). Set CRAWL4AI_API_TOKEN (e.g. in a local .env; no
+  #     default is baked in here on purpose) before relying on this
+  #     service from outside its own container.
+  #   - Once reachable, `/crawl` itself ALSO requires
+  #     `Authorization: Bearer <CRAWL4AI_API_TOKEN>` (401
+  #     `{"detail":"Authentication required"}` otherwise) — see
+  #     HttpCrawl4AIBackend in apps/worker/src/agents/websiteCrawler.ts,
+  #     which now sends this header when its apiToken option (or the
+  #     CRAWL4AI_API_TOKEN env var) is set.
+  # To start ONLY this service once you've decided to use it:
+  #   CRAWL4AI_API_TOKEN=<your-token> docker compose --profile crawl4ai up -d crawl4ai
+  crawl4ai:
+    image: unclecode/crawl4ai:0.9.6
+    profiles: ["crawl4ai"]
+    restart: unless-stopped
+    environment:
+      # No default on purpose: see the loopback-bind note above — an
+      # operator must consciously set this before exposing the service.
+      CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:-}
+    ports:
+      - "${CRAWL4AI_PORT:-11235}:11235"
+    healthcheck:
+      # This image is Python-based (no `node` binary), unlike the other
+      # services' Node healthchecks above — use curl instead. Note this
+      # healthcheck runs *inside* the container against its own loopback,
+      # so it reports healthy even when CRAWL4AI_API_TOKEN is unset and the
+      # service is unreachable from outside — healthy here is necessary,
+      # not sufficient; see the note above.
+      test: ["CMD-SHELL", "curl -f http://localhost:11235/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # OPT-IN ONLY, not started by a plain `docker compose up`. Self-hosted
+  # SearXNG metasearch instance backing SearXNGSearchAdapter (competitor
+  # auto-discovery's Search Provider Manager — apps/api/src/lib/
+  # searchProviderManager.ts). Uses the official searxng/searxng image
+  # (simpler and more maintainable than building from a manually cloned
+  # copy of the searxng source) with a minimal settings.yml override
+  # (./searxng/settings.yml, mounted read-only) that enables the JSON
+  # output format the adapter requires — see that file's own comments for
+  # why, and docs.searxng.org/dev/search_api.html for the upstream API.
+  #
+  # Reachable by the `api` container at http://searxng:8080 on the shared
+  # compose network (this is SEARXNG_BASE_URL's default above) — the
+  # `ports:` mapping below is only for host-side debugging/curl, never
+  # required for the api service to reach it.
+  #
+  # To start ONLY this service once you've decided to use it:
+  #   docker compose --profile searxng up -d searxng
+  searxng:
+    image: searxng/searxng:latest
+    profiles: ["searxng"]
+    restart: unless-stopped
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    ports:
+      - "${SEARXNG_PORT:-8081}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # React + TypeScript dashboard UI (see apps/dashboard), served as a
+  # static build. VITE_API_BASE_URL is baked in at build time, so it
+  # points at wherever the browser (not this container) can reach apps/api.
+  dashboard:
+    build:
+      context: .
+      dockerfile: apps/dashboard/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${DASHBOARD_API_BASE_URL:-http://localhost:4000/api/v1}
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      PORT: 3000
+    ports:
+      - "${DASHBOARD_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # OPT-IN ONLY (`--profile nginx`). Reverse proxy fronting the dashboard and
+  # api behind a single port 80/443, so only this port needs to be open on a
+  # VM instead of exposing 3000/4000 directly. One templated config
+  # (./nginx/templates/default.conf.template) serves both local testing
+  # (NGINX_SERVER_NAME=localhost) and the prod VM (NGINX_SERVER_NAME=your
+  # real domain) — only .env differs between the two, nothing else changes.
+  # `/api/` routes to the api service, everything else to the dashboard.
+  # To start: `docker compose --profile nginx up -d --build nginx`
+  nginx:
+    image: nginx:1.27-alpine
+    profiles: ["nginx"]
+    restart: unless-stopped
+    depends_on:
+      - api
+      - dashboard
+    environment:
+      NGINX_SERVER_NAME: ${NGINX_SERVER_NAME:-localhost}
+      # HTTPS (cert/key placed on the host, e.g. ~/certs/devlauch.{crt,key}):
+      # set NGINX_CONF_TEMPLATE=default-ssl and NGINX_SSL_CERT_DIR to that
+      # host directory in .env, then `docker compose --profile nginx up -d
+      # --build nginx`. Left unset (the default), this is unchanged plain
+      # HTTP on port 80 -- nothing about existing local/dev usage changes.
+      NGINX_SSL_CERT_FILE: ${NGINX_SSL_CERT_FILE:-devlauch.crt}
+      NGINX_SSL_KEY_FILE: ${NGINX_SSL_KEY_FILE:-devlauch.key}
+    volumes:
+      # Only ONE template is ever mounted to this one destination path (so
+      # nginx never sees both default.conf.template AND
+      # default-ssl.conf.template at once, which would double-`listen 80`)
+      # -- which source file that is is picked by NGINX_CONF_TEMPLATE below.
+      - ./nginx/templates/${NGINX_CONF_TEMPLATE:-default}.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${NGINX_SSL_CERT_DIR:-./nginx/certs}:/etc/nginx/certs:ro
+      # The real tracking snippet (apps/dashboard's install-code snippets all
+      # reference "{origin}/embed/analytics.js") -- served directly as a
+      # static file by the /embed/ location in both templates above. Without
+      # this mount, that path fell through to the dashboard's SPA catch-all
+      # and silently served index.html (a 200, but not real JS) for it.
+      - ./packages/embed-widget:/usr/share/nginx/embed:ro
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+      - "${NGINX_HTTPS_PORT:-443}:443"
+
+volumes:
+  devlaunch_postgres_data:
+  devlaunch_redis_data:
+  # Client PDF reports (see apps/worker/src/reports/reportFileStore.ts and
+  # apps/api/src/routes/reports.ts). No S3/object storage is configured in
+  # this environment, so generated PDFs live here instead, shared between
+  # the api and worker services.
+  devlaunch_report_files:
+  # Lead-magnet file uploads (Milestone 3, apps/api/src/lib/fileStorage.ts's
+  # LocalDiskFileStorage). Same "no object storage configured" rationale as
+  # devlaunch_report_files above, kept as its own volume — only the api
+  # service mounts it.
+  devlaunch_lead_magnet_files:
